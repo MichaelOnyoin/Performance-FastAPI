@@ -134,6 +134,8 @@ def _is_own_employee(user: User, employee_id: int, db: Session) -> bool:
     return bool(own and own.id == employee_id)
 
 def _can_review_entry(user: User, entry: Entry, db: Session) -> bool:
+    if entry.workflow_bypassed:
+        return False
     if user.role == "Supervisor":
         return entry.status == "Submitted" and entry.employee_id in _supervised_employee_ids(user, db) and not _is_own_employee(user, entry.employee_id, db)
     if user.role == "Partner":
@@ -556,10 +558,11 @@ def entries(month: str|None=None, employee_id: int|None=None, db: Session=Depend
              "actual": entry.actual, "performance_pct": entry.performance_pct, "score": entry.score,
              "target": entry.target_snapshot if entry.target_snapshot is not None else kpi.target,
              "final_score": entry.final_score, "status": entry.status,
+             "workflow_bypassed": entry.workflow_bypassed,
              "employee_comments": entry.employee_comments,
              "supervisor_comments": entry.supervisor_comments, "partner_comments": entry.partner_comments,
-             "can_review": ((user.role == "Supervisor" and entry.status == "Submitted" and entry.employee_id in supervised_ids and (not own_employee or own_employee.id != entry.employee_id)) or
-                            (user.role == "Partner" and entry.status == "Supervisor Approved" and (not own_employee or own_employee.id != entry.employee_id))),
+             "can_review": ((user.role == "Supervisor" and entry.status == "Submitted" and not entry.workflow_bypassed and entry.employee_id in supervised_ids and (not own_employee or own_employee.id != entry.employee_id)) or
+                            (user.role == "Partner" and entry.status == "Supervisor Approved" and not entry.workflow_bypassed and (not own_employee or own_employee.id != entry.employee_id))),
              "has_context": entry.context is not None,
              "context_filename": _unpack_context(entry.context)[0] if entry.context else None}
             for entry, employee_name, kpi in rows]
@@ -700,7 +703,10 @@ def generate(data:GenerateRequest, db:Session=Depends(get_db), _=Depends(require
 
 @router.post("/entries/import-excel")
 def import_entry_actuals(file: UploadFile=File(...), month: date=Form(...), employee_id: int|None=Form(default=None),
+                         bypass_approval: bool=Form(default=False),
                          db: Session=Depends(get_db), user: User=Depends(current_user)):
+    if bypass_approval and user.role != "Admin":
+        raise HTTPException(403, "Only Admins can bypass the approval workflow")
     if user.role in ("Employee", "Supervisor", "Partner"):
         employee = _linked_employee(user, db)
         if not employee:
@@ -763,7 +769,8 @@ def import_entry_actuals(file: UploadFile=File(...), month: date=Form(...), empl
     protected = 0
     for row, kpi, actual in resolved:
         entry = db.query(Entry).filter_by(employee_id=employee.id, kpi_id=kpi.id, month=reporting_month).first()
-        if entry.status not in ("Draft", "Rejected"):
+        importable_statuses = ("Draft", "Rejected")
+        if entry.status not in importable_statuses and not (bypass_approval and entry.status in ("Submitted", "Supervisor Approved")):
             protected += 1
             issues.append({"row": None, "kpi": kpi.name, "reason": f"Entry is {entry.status}; existing reviewed data was left unchanged"})
             continue
@@ -772,11 +779,15 @@ def import_entry_actuals(file: UploadFile=File(...), month: date=Form(...), empl
         entry.actual = actual
         entry.employee_comments = row["comments"]
         calculate(entry, kpi, next(assignment for assignment, assigned_kpi in assignments if assigned_kpi.id == kpi.id))
+        if bypass_approval:
+            entry.status = "Submitted"
+            entry.workflow_bypassed = True
         imported += 1
 
     db.commit()
     return {"employee_id": employee.id, "employee_name": employee.name, "month": reporting_month.isoformat(),
-            "imported": imported, "created_entries": created_entries, "protected": protected, "issues": issues}
+            "imported": imported, "created_entries": created_entries, "protected": protected,
+            "approval_bypassed": bool(bypass_approval), "issues": issues}
 
 @router.get("/dashboard")
 def dashboard(month:str, db:Session=Depends(get_db), _=Depends(require_roles("Manager","Partner","Admin"))):

@@ -38,9 +38,11 @@ def ensure_review_schema():
     inspector = inspect(engine)
     if inspector.has_table("entries"):
         columns = {column["name"] for column in inspector.get_columns("entries")}
-        if "partner_comments" not in columns:
-            with engine.begin() as connection:
+        with engine.begin() as connection:
+            if "partner_comments" not in columns:
                 connection.execute(text("ALTER TABLE entries ADD COLUMN partner_comments TEXT"))
+            if "workflow_bypassed" not in columns:
+                connection.execute(text("ALTER TABLE entries ADD COLUMN workflow_bypassed BOOLEAN NOT NULL DEFAULT FALSE"))
     inspector = inspect(engine)
     if inspector.has_table("employee_kpis"):
         columns = {column["name"] for column in inspector.get_columns("employee_kpis")}

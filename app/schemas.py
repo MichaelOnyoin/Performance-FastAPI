@@ -133,6 +133,7 @@ class EntryOut(BaseModel):
     score: float|None
     final_score: float|None
     status: str
+    workflow_bypassed: bool = False
     employee_comments: str|None = None
     supervisor_comments: str|None = None
     partner_comments: str|None = None

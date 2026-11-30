@@ -1,5 +1,5 @@
 from datetime import date, datetime
-from sqlalchemy import String, Float, ForeignKey, Date, DateTime, Text, LargeBinary, UniqueConstraint
+from sqlalchemy import String, Float, ForeignKey, Date, DateTime, Text, LargeBinary, UniqueConstraint, Boolean
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 from .database import Base
 
@@ -75,6 +75,7 @@ class Entry(Base):
     partner_comments: Mapped[str|None] = mapped_column(Text, nullable=True)
     context: Mapped[bytes|None] = mapped_column(LargeBinary, nullable=True)
     status: Mapped[str] = mapped_column(String(30), default="Draft", index=True)
+    workflow_bypassed: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
     updated_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
     employee: Mapped[Employee] = relationship(back_populates="entries")
     kpi: Mapped[KPI] = relationship()
