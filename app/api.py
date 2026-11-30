@@ -231,16 +231,19 @@ def employee_profile(user: User = Depends(current_user), db: Session = Depends(g
     employee = db.query(Employee).filter(func.lower(Employee.email) == user.email.lower()).first()
     if not employee:
         raise HTTPException(404, "No employee profile is linked to this account")
-    total_score, actual_sum = (db.query(func.sum(Entry.final_score), func.sum(Entry.actual))
-                               .filter(Entry.employee_id == employee.id).one())
     rows = (db.query(Entry.month, func.sum(Entry.final_score), func.sum(Entry.actual))
             .filter(Entry.employee_id == employee.id)
             .group_by(Entry.month).order_by(Entry.month).all())
+    recorded_rows = [(month, score or 0, actual or 0) for month, score, actual in rows if (score or 0) != 0]
+    total_score = sum(score for _, score, _ in recorded_rows)
+    actual_sum = sum(actual for _, _, actual in recorded_rows)
+    average_score = total_score / len(recorded_rows) if recorded_rows else 0
     return {"employee": {"id": employee.id, "name": employee.name, "email": employee.email,
                           "team": employee.team, "service_line": employee.service_line},
-            "total_score": total_score or 0, "actual_sum": actual_sum or 0,
+            "total_score": total_score, "average_score": average_score,
+            "actual_sum": actual_sum, "recorded_months": len(recorded_rows),
             "points": [{"month": month.isoformat(), "total_score": score or 0, "actual_sum": actual or 0}
-                       for month, score, actual in rows]}
+                       for month, score, actual in recorded_rows]}
 
 @router.get("/employees", response_model=list[EmployeeOut])
 def employees(db: Session=Depends(get_db), user: User=Depends(current_user)):
