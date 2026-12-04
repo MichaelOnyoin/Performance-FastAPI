@@ -8,7 +8,7 @@ class Settings(BaseSettings):
     database_url: str = os.environ.get("DB_URL")
     access_token_minutes: int = 480
     frontend_url: str = "https://localhost:5173"
-    cors_origins: str = "http://localhost:5173,http://127.0.0.1:5173,https://performance-react-nine.vercel.app,https://hlb.onyoin.com,https://jrc-performance.vercel.app,https://jrc.onyoin.com,'*',https://scorecard.jimrobertsconsulting.com"
+    cors_origins: str = "http://localhost:5173,http://127.0.0.1:5173,https://performance-react-nine.vercel.app,https://hlb.onyoin.com,https://jrc-performance.vercel.app,https://jrc.onyoin.com,'https://scorecard.hlbjimroberts.com',https://scorecard.jimrobertsconsulting.com"
     # smtp_host: str|None = os.environ.get("SMTP_HOST")
     # smtp_port: int = 465
     # smtp_username: str|None = os.environ.get("SMTP_USERNAME")
