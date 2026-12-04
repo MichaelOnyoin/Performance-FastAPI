@@ -800,13 +800,34 @@ def dashboard(month:str, db:Session=Depends(get_db), _=Depends(require_roles("Ma
     return {"month":month,"teams":[{"team":x,"average_score":y or 0} for x,y in team_rows],"employees":[{"employee_id":employee_id,"employee":name,"team":team,"total_score":total_score or 0,"percentage_score":(total_score or 0) / 5 * 100} for employee_id,name,team,total_score in people]}
 
 @router.get("/dashboard/employee-trend")
-def employee_trend(employee_id:int, year:int, db:Session=Depends(get_db), _=Depends(require_roles("Manager","Partner","Admin"))):
+def employee_trend(employee_id:int, start_month:str|None=None, end_month:str|None=None, year:int|None=None,
+                   db:Session=Depends(get_db), _=Depends(require_roles("Manager","Partner","Admin"))):
     employee = db.get(Employee, employee_id)
     if not employee: raise HTTPException(404, "Employee not found")
-    start, end = date(year, 1, 1), date(year + 1, 1, 1)
+    if start_month is None and end_month is None:
+        selected_year = year or date.today().year
+        start, end = date(selected_year, 1, 1), date(selected_year, 12, 1)
+    elif start_month is None or end_month is None:
+        raise HTTPException(422, "Provide both start_month and end_month")
+    else:
+        try:
+            start = date.fromisoformat(f"{start_month}-01")
+            end = date.fromisoformat(f"{end_month}-01")
+        except ValueError:
+            raise HTTPException(422, "Months must use YYYY-MM format")
+        if start > end:
+            raise HTTPException(422, "Start month must be on or before end month")
     rows = (db.query(Entry.month, func.sum(Entry.final_score))
-              .filter(Entry.employee_id == employee_id, Entry.month >= start, Entry.month < end)
+              .filter(Entry.employee_id == employee_id, Entry.month >= start, Entry.month <= end)
               .group_by(Entry.month).order_by(Entry.month).all())
-    percentage_by_month = {month.month: (total_score or 0) / 5 * 100 for month, total_score in rows}
-    return {"employee_id":employee.id,"employee":employee.name,"year":year,
-            "points":[{"month":date(year, month, 1).isoformat(), "percentage_score":percentage_by_month.get(month, 0)} for month in range(1, 13)]}
+    percentage_by_month = {month: (total_score or 0) / 5 * 100 for month, total_score in rows}
+    points = []
+    current = start
+    while current <= end:
+        points.append({"month": current.isoformat(), "percentage_score": percentage_by_month.get(current, 0)})
+        if current.month == 12:
+            current = date(current.year + 1, 1, 1)
+        else:
+            current = date(current.year, current.month + 1, 1)
+    return {"employee_id":employee.id,"employee":employee.name,
+            "start_month":start.isoformat(),"end_month":end.isoformat(),"points":points}
