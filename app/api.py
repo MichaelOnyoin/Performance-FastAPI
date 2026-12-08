@@ -18,7 +18,7 @@ from sqlalchemy.orm import Session
 from openpyxl import load_workbook
 from .database import get_db
 from .models import User, Employee, KPI, Entry, EmployeeKPI, EmployeeSupervisor, PasswordResetToken
-from .schemas import Token, EmployeeSignup, ForgotPasswordRequest, ResetPasswordRequest, EmployeeCreate, EmployeeOut, EntryUpdate, AdminEntryActualUpdate, BulkEntrySubmission, ReviewUpdate, SupervisorAssignmentUpdate, GenerateRequest, EntryOut, KPIUpdate, KPICreate, KPIOut, EmployeeKPIAssignmentUpdate, UserRoleUpdate, UserOut
+from .schemas import Token, EmployeeSignup, ForgotPasswordRequest, ResetPasswordRequest, ChangePasswordRequest, EmployeeCreate, EmployeeOut, EntryUpdate, AdminEntryActualUpdate, BulkEntrySubmission, ReviewUpdate, SupervisorAssignmentUpdate, GenerateRequest, EntryOut, KPIUpdate, KPICreate, KPIOut, EmployeeKPIAssignmentUpdate, UserRoleUpdate, UserOut
 from .auth import verify_password, hash_password, create_token, current_user, require_roles
 from .services import calculate, generate_month
 from .config import settings
@@ -215,6 +215,16 @@ def reset_password(data: ResetPasswordRequest, db: Session=Depends(get_db)):
     ).update({PasswordResetToken.used_at: now}, synchronize_session=False)
     db.commit()
     return {"message": "Your password has been reset. You can now sign in with your new password."}
+
+@router.post("/auth/change-password")
+def change_password(data: ChangePasswordRequest, user: User=Depends(current_user), db: Session=Depends(get_db)):
+    if not verify_password(data.current_password, user.password_hash):
+        raise HTTPException(400, "Current password is incorrect")
+    if verify_password(data.new_password, user.password_hash):
+        raise HTTPException(422, "Choose a new password different from your current password")
+    user.password_hash = hash_password(data.new_password)
+    db.commit()
+    return {"message": "Your password has been changed successfully."}
 
 @router.post("/auth/token", response_model=Token)
 def login(form: OAuth2PasswordRequestForm = Depends(), db: Session = Depends(get_db)):

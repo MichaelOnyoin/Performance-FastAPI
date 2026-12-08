@@ -9,3 +9,4 @@ __pycache__/
 docker
 # Claude Code session checkpoints
 .context/
+.git
