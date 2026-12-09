@@ -34,6 +34,28 @@ def get_db():
     finally:
         db.close()
 
+def sync_user_id_sequence():
+    """Advance PostgreSQL's users.id sequence past manually imported IDs."""
+    if engine.dialect.name != "postgresql":
+        return
+    with engine.begin() as connection:
+        if not inspect(connection).has_table("users"):
+            return
+        # Keep concurrent signups from inserting while the sequence is recalculated.
+        connection.execute(text("LOCK TABLE users IN SHARE ROW EXCLUSIVE MODE"))
+        sequence_name = connection.execute(
+            text("SELECT pg_get_serial_sequence('users', 'id')")
+        ).scalar_one_or_none()
+        if not sequence_name:
+            return
+        connection.execute(text("""
+            SELECT setval(
+                CAST(:sequence_name AS regclass),
+                COALESCE((SELECT MAX(id) FROM users), 1),
+                EXISTS(SELECT 1 FROM users)
+            )
+        """), {"sequence_name": sequence_name})
+
 def ensure_review_schema():
     inspector = inspect(engine)
     if inspector.has_table("entries"):
