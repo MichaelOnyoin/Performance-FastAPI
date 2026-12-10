@@ -243,10 +243,10 @@ def forgot_password(data: ForgotPasswordRequest, db: Session=Depends(get_db)):
         reset_url = f"{settings.frontend_url.rstrip('/')}/reset-password?token={quote(token)}"
         try:
             send_password_reset_email(user.email, reset_url)
-        except Exception:
+        except Exception as exc:
             reset_token.used_at = datetime.utcnow()
             db.commit()
-            logger.exception("Unable to send a password reset email")
+            logger.error("Unable to send a password reset email via SMTP host %r: %s", settings.smtp_host, exc)
     return {"message": "If an active account exists for that email, a reset link will be sent shortly."}
 
 @router.post("/auth/reset-password")
