@@ -37,6 +37,16 @@ class EmployeeSupervisor(Base):
     employee_id: Mapped[int] = mapped_column(ForeignKey("employees.id"), primary_key=True)
     supervisor_user_id: Mapped[int] = mapped_column(ForeignKey("users.id"), index=True)
 
+class EmployeeManager(Base):
+    __tablename__ = "employee_managers"
+    employee_id: Mapped[int] = mapped_column(ForeignKey("employees.id"), primary_key=True)
+    manager_user_id: Mapped[int] = mapped_column(ForeignKey("users.id"), index=True)
+
+class ManagerPartner(Base):
+    __tablename__ = "manager_partners"
+    manager_user_id: Mapped[int] = mapped_column(ForeignKey("users.id"), primary_key=True)
+    partner_user_id: Mapped[int] = mapped_column(ForeignKey("users.id"), index=True)
+
 class KPI(Base):
     __tablename__ = "kpis"
     id: Mapped[int] = mapped_column(primary_key=True)
@@ -72,6 +82,7 @@ class Entry(Base):
     target_snapshot: Mapped[float|None] = mapped_column(Float, nullable=True)
     employee_comments: Mapped[str|None] = mapped_column(Text, nullable=True)
     supervisor_comments: Mapped[str|None] = mapped_column(Text, nullable=True)
+    manager_comments: Mapped[str|None] = mapped_column(Text, nullable=True)
     partner_comments: Mapped[str|None] = mapped_column(Text, nullable=True)
     context: Mapped[bytes|None] = mapped_column(LargeBinary, nullable=True)
     status: Mapped[str] = mapped_column(String(30), default="Draft", index=True)

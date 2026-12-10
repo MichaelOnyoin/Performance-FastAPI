@@ -12,13 +12,13 @@ from urllib.parse import quote
 from fastapi import APIRouter, Depends, HTTPException, UploadFile, File, Form
 from fastapi.responses import Response
 from fastapi.security import OAuth2PasswordRequestForm
-from sqlalchemy import func
+from sqlalchemy import func, or_
 from sqlalchemy.exc import IntegrityError
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, aliased
 from openpyxl import load_workbook
 from .database import get_db
-from .models import User, Employee, KPI, Entry, EmployeeKPI, EmployeeSupervisor, PasswordResetToken
-from .schemas import Token, EmployeeSignup, ForgotPasswordRequest, ResetPasswordRequest, ChangePasswordRequest, EmployeeCreate, EmployeeOut, EntryUpdate, AdminEntryActualUpdate, BulkEntrySubmission, ReviewUpdate, SupervisorAssignmentUpdate, GenerateRequest, EntryOut, KPIUpdate, KPICreate, KPIOut, EmployeeKPIAssignmentUpdate, UserRoleUpdate, UserOut
+from .models import User, Employee, KPI, Entry, EmployeeKPI, EmployeeSupervisor, EmployeeManager, ManagerPartner, PasswordResetToken
+from .schemas import Token, EmployeeSignup, ForgotPasswordRequest, ResetPasswordRequest, ChangePasswordRequest, EmployeeCreate, EmployeeOut, EntryUpdate, AdminEntryActualUpdate, BulkEntrySubmission, ReviewUpdate, SupervisorAssignmentUpdate, ManagerAssignmentUpdate, ManagerPartnerAssignmentUpdate, GenerateRequest, EntryOut, KPIUpdate, KPICreate, KPIOut, EmployeeKPIAssignmentUpdate, UserRoleUpdate, UserOut
 from .auth import verify_password, hash_password, create_token, current_user, require_roles
 from .services import calculate, generate_month
 from .config import settings
@@ -129,6 +129,54 @@ def _supervisor_assigned(employee_id: int, db: Session) -> bool:
         EmployeeSupervisor.employee_id == employee_id
     ).first() is not None
 
+def _managed_employee_ids(user: User, db: Session) -> set[int]:
+    return {row[0] for row in db.query(EmployeeManager.employee_id)
+            .join(Employee, EmployeeManager.employee_id == Employee.id)
+            .filter(EmployeeManager.manager_user_id == user.id, Employee.is_active.is_(True)).all()}
+
+def _manager_for_employee(employee_id: int, db: Session) -> int|None:
+    assignment = db.get(EmployeeManager, employee_id)
+    if assignment:
+        return assignment.manager_user_id
+    employee = db.get(Employee, employee_id)
+    if employee and employee.email:
+        manager = db.query(User).filter(func.lower(User.email) == employee.email.lower(),
+                                        User.role == "Manager", User.is_active.is_(True)).first()
+        return manager.id if manager else None
+    return None
+
+def _partner_for_manager(manager_user_id: int, db: Session) -> int|None:
+    assignment = db.get(ManagerPartner, manager_user_id)
+    return assignment.partner_user_id if assignment else None
+
+def _partner_for_employee(employee_id: int, db: Session) -> int|None:
+    manager_user_id = _manager_for_employee(employee_id, db)
+    return _partner_for_manager(manager_user_id, db) if manager_user_id else None
+
+def _submission_status(user: User, employee_id: int, db: Session) -> str:
+    if user.role == "Manager":
+        if not _is_own_employee(user, employee_id, db):
+            raise HTTPException(404, "Entry not found")
+        if not _partner_for_manager(user.id, db):
+            raise HTTPException(409, "An Admin must assign a Partner to your Manager account before you can submit")
+        return "Submitted to Partner"
+    if user.role == "Supervisor" and _is_own_employee(user, employee_id, db):
+        manager_user_id = _manager_for_employee(employee_id, db)
+        if not manager_user_id:
+            raise HTTPException(409, "An Admin must assign a Manager to review your KPI entries")
+        if not _partner_for_manager(manager_user_id, db):
+            raise HTTPException(409, "An Admin must assign a Partner to your Manager before you can submit")
+        return "Submitted to Manager"
+    if user.role not in ("Employee", "Supervisor", "Partner", "Manager"):
+        raise HTTPException(403, "This account cannot submit personal KPI actuals")
+    if not _supervisor_assigned(employee_id, db):
+        raise HTTPException(409, "An Admin must assign a Supervisor before you can submit KPI actuals")
+    if not db.get(EmployeeManager, employee_id):
+        raise HTTPException(409, "An Admin must assign a Manager after the Supervisor before you can submit KPI actuals")
+    if not _partner_for_employee(employee_id, db):
+        raise HTTPException(409, "An Admin must assign a Partner to the employee's Manager before you can submit")
+    return "Submitted"
+
 def _is_own_employee(user: User, employee_id: int, db: Session) -> bool:
     own = _linked_employee(user, db)
     return bool(own and own.id == employee_id)
@@ -138,8 +186,12 @@ def _can_review_entry(user: User, entry: Entry, db: Session) -> bool:
         return False
     if user.role == "Supervisor":
         return entry.status == "Submitted" and entry.employee_id in _supervised_employee_ids(user, db) and not _is_own_employee(user, entry.employee_id, db)
+    if user.role == "Manager":
+        return entry.status in ("Supervisor Approved", "Submitted to Manager") and entry.employee_id in _managed_employee_ids(user, db) and not _is_own_employee(user, entry.employee_id, db)
     if user.role == "Partner":
-        return entry.status == "Supervisor Approved" and not _is_own_employee(user, entry.employee_id, db)
+        return (entry.status in ("Manager Approved", "Submitted to Partner")
+                and _partner_for_employee(entry.employee_id, db) == user.id
+                and not _is_own_employee(user, entry.employee_id, db))
     return False
 
 def _check_entry_access(entry: Entry, user: User, db: Session):
@@ -149,6 +201,9 @@ def _check_entry_access(entry: Entry, user: User, db: Session):
             raise HTTPException(404, "Entry not found")
     elif user.role == "Supervisor":
         if not (_is_own_employee(user, entry.employee_id, db) or entry.employee_id in _supervised_employee_ids(user, db)):
+            raise HTTPException(404, "Entry not found")
+    elif user.role == "Manager":
+        if not (_is_own_employee(user, entry.employee_id, db) or entry.employee_id in _managed_employee_ids(user, db)):
             raise HTTPException(404, "Entry not found")
     elif user.role not in ("Admin", "Manager", "Partner"):
         raise HTTPException(403, "Insufficient permissions")
@@ -267,6 +322,9 @@ def employees(db: Session=Depends(get_db), user: User=Depends(current_user)):
         if own:
             allowed_ids.add(own.id)
         return query.filter(Employee.id.in_(allowed_ids)).all() if allowed_ids else []
+    if user.role == "Manager":
+        allowed_ids = _managed_employee_ids(user, db)
+        return query.filter(Employee.id.in_(allowed_ids)).all() if allowed_ids else []
     if user.role not in ("Admin", "Partner", "Manager"):
         raise HTTPException(403, "Insufficient permissions")
     return query.all()
@@ -283,13 +341,19 @@ def list_reviewers(db: Session=Depends(get_db), _=Depends(require_roles("Admin",
 
 @router.get("/admin/supervision")
 def list_supervision(db: Session=Depends(get_db), _=Depends(require_roles("Admin"))):
-    rows = (db.query(Employee, EmployeeSupervisor.supervisor_user_id, User.full_name)
+    SupervisorAccount = aliased(User)
+    ManagerAccount = aliased(User)
+    rows = (db.query(Employee, EmployeeSupervisor.supervisor_user_id, SupervisorAccount.full_name,
+                     EmployeeManager.manager_user_id, ManagerAccount.full_name)
             .outerjoin(EmployeeSupervisor, EmployeeSupervisor.employee_id == Employee.id)
-            .outerjoin(User, User.id == EmployeeSupervisor.supervisor_user_id)
+            .outerjoin(SupervisorAccount, SupervisorAccount.id == EmployeeSupervisor.supervisor_user_id)
+            .outerjoin(EmployeeManager, EmployeeManager.employee_id == Employee.id)
+            .outerjoin(ManagerAccount, ManagerAccount.id == EmployeeManager.manager_user_id)
             .filter(Employee.is_active.is_(True)).order_by(Employee.name).all())
     return [{"employee_id": employee.id, "employee_name": employee.name,
-             "supervisor_user_id": supervisor_id, "supervisor_name": supervisor_name}
-            for employee, supervisor_id, supervisor_name in rows]
+             "supervisor_user_id": supervisor_id, "supervisor_name": supervisor_name,
+             "manager_user_id": manager_id, "manager_name": manager_name}
+            for employee, supervisor_id, supervisor_name, manager_id, manager_name in rows]
 
 @router.put("/admin/employees/{employee_id}/supervisor")
 def assign_employee_supervisor(employee_id: int, data: SupervisorAssignmentUpdate,
@@ -317,6 +381,66 @@ def assign_employee_supervisor(employee_id: int, data: SupervisorAssignmentUpdat
     return {"employee_id": employee_id, "supervisor_user_id": supervisor.id,
             "supervisor_name": supervisor.full_name}
 
+@router.put("/admin/employees/{employee_id}/manager")
+def assign_employee_manager(employee_id: int, data: ManagerAssignmentUpdate,
+                            db: Session=Depends(get_db), _=Depends(require_roles("Admin"))):
+    employee = db.get(Employee, employee_id)
+    if not employee or not employee.is_active:
+        raise HTTPException(404, "Employee not found")
+    assignment = db.get(EmployeeManager, employee_id)
+    if data.manager_user_id is None:
+        if assignment:
+            db.delete(assignment)
+        db.commit()
+        return {"employee_id": employee_id, "manager_user_id": None}
+    manager = db.get(User, data.manager_user_id)
+    if not manager or not manager.is_active or manager.role != "Manager":
+        raise HTTPException(422, "Choose an active user with the Manager role")
+    if employee.email and employee.email.lower() == manager.email.lower():
+        raise HTTPException(422, "Managers' own entries route to their assigned Partner; do not assign the Manager to themselves")
+    if assignment is None:
+        assignment = EmployeeManager(employee_id=employee_id, manager_user_id=manager.id)
+        db.add(assignment)
+    else:
+        assignment.manager_user_id = manager.id
+    db.commit()
+    return {"employee_id": employee_id, "manager_user_id": manager.id, "manager_name": manager.full_name}
+
+@router.get("/admin/manager-partners")
+def list_manager_partners(db: Session=Depends(get_db), _=Depends(require_roles("Admin"))):
+    PartnerAccount = aliased(User)
+    rows = (db.query(User, ManagerPartner.partner_user_id, PartnerAccount.full_name)
+            .outerjoin(ManagerPartner, ManagerPartner.manager_user_id == User.id)
+            .outerjoin(PartnerAccount, PartnerAccount.id == ManagerPartner.partner_user_id)
+            .filter(User.role == "Manager", User.is_active.is_(True))
+            .order_by(User.full_name, User.email).all())
+    return [{"manager_user_id": manager.id, "manager_name": manager.full_name,
+             "partner_user_id": partner_id, "partner_name": partner_name}
+            for manager, partner_id, partner_name in rows]
+
+@router.put("/admin/managers/{manager_user_id}/partner")
+def assign_manager_partner(manager_user_id: int, data: ManagerPartnerAssignmentUpdate,
+                           db: Session=Depends(get_db), _=Depends(require_roles("Admin"))):
+    manager = db.get(User, manager_user_id)
+    if not manager or not manager.is_active or manager.role != "Manager":
+        raise HTTPException(404, "Active Manager not found")
+    assignment = db.get(ManagerPartner, manager_user_id)
+    if data.partner_user_id is None:
+        if assignment:
+            db.delete(assignment)
+        db.commit()
+        return {"manager_user_id": manager_user_id, "partner_user_id": None}
+    partner = db.get(User, data.partner_user_id)
+    if not partner or not partner.is_active or partner.role != "Partner":
+        raise HTTPException(422, "Choose an active user with the Partner role")
+    if assignment is None:
+        assignment = ManagerPartner(manager_user_id=manager.id, partner_user_id=partner.id)
+        db.add(assignment)
+    else:
+        assignment.partner_user_id = partner.id
+    db.commit()
+    return {"manager_user_id": manager.id, "partner_user_id": partner.id, "partner_name": partner.full_name}
+
 @router.patch("/admin/users/{user_id}/role", response_model=UserOut)
 def update_user_role(user_id: int, data: UserRoleUpdate, db: Session=Depends(get_db), admin: User=Depends(require_roles("Admin"))):
     user = db.get(User, user_id)
@@ -328,6 +452,14 @@ def update_user_role(user_id: int, data: UserRoleUpdate, db: Session=Depends(get
         assigned_count = db.query(EmployeeSupervisor).filter(EmployeeSupervisor.supervisor_user_id == user.id).count()
         if assigned_count:
             raise HTTPException(409, "Reassign or remove this supervisor's employees before changing their role")
+    if user.role == "Manager" and data.role != "Manager":
+        assigned_employees = db.query(EmployeeManager).filter(EmployeeManager.manager_user_id == user.id).count()
+        partner_assignment = db.get(ManagerPartner, user.id)
+        if assigned_employees or partner_assignment:
+            raise HTTPException(409, "Reassign this Manager's employees and Partner before changing their role")
+    if user.role == "Partner" and data.role != "Partner":
+        if db.query(ManagerPartner).filter(ManagerPartner.partner_user_id == user.id).count():
+            raise HTTPException(409, "Assign another Partner to this Manager before changing the role")
     if user.role == "Admin" and data.role != "Admin":
         active_admins = db.query(User).filter(User.role == "Admin", User.is_active.is_(True)).count()
         if active_admins <= 1:
@@ -349,6 +481,9 @@ def delete_user(user_id: int, db: Session=Depends(get_db), admin: User=Depends(r
         if active_admins <= 1:
             raise HTTPException(409, "At least one active Admin account must remain")
     db.query(EmployeeSupervisor).filter(EmployeeSupervisor.supervisor_user_id == user.id).delete(synchronize_session=False)
+    db.query(EmployeeManager).filter(EmployeeManager.manager_user_id == user.id).delete(synchronize_session=False)
+    db.query(ManagerPartner).filter(or_(ManagerPartner.manager_user_id == user.id,
+                                        ManagerPartner.partner_user_id == user.id)).delete(synchronize_session=False)
     db.query(PasswordResetToken).filter(PasswordResetToken.user_id == user.id).delete(synchronize_session=False)
     db.delete(user)
     db.commit()
@@ -467,7 +602,7 @@ def my_entries(month: date|None=None, user: User=Depends(current_user), db: Sess
              "month": entry.month, "actual": entry.actual, "performance_pct": entry.performance_pct,
              "score": entry.score, "final_score": entry.final_score, "status": entry.status,
              "employee_comments": entry.employee_comments, "supervisor_comments": entry.supervisor_comments,
-             "partner_comments": entry.partner_comments,
+             "manager_comments": entry.manager_comments, "partner_comments": entry.partner_comments,
              "kpi_name": kpi.name, "kpi_code": kpi.code, "target": entry.target_snapshot if entry.target_snapshot is not None else kpi.target,
              "unit_notes": kpi.unit_notes, "perspective": kpi.perspective,
              "has_context": entry.context is not None,
@@ -476,13 +611,12 @@ def my_entries(month: date|None=None, user: User=Depends(current_user), db: Sess
 
 @router.post("/my/entries/submit")
 def submit_month_entries(month: date, data: BulkEntrySubmission, user: User=Depends(current_user), db: Session=Depends(get_db)):
-    if user.role not in ("Employee", "Supervisor", "Partner"):
+    if user.role not in ("Employee", "Supervisor", "Partner", "Manager"):
         raise HTTPException(403, "This account cannot submit personal KPI actuals")
     employee = _linked_employee(user, db)
     if not employee:
         raise HTTPException(404, "No active employee profile is linked to this account")
-    if not _supervisor_assigned(employee.id, db):
-        raise HTTPException(409, "An Admin must assign a Supervisor before you can submit KPI actuals")
+    submission_status = _submission_status(user, employee.id, db)
     submitted_ids = [item.entry_id for item in data.entries]
     if len(submitted_ids) != len(set(submitted_ids)):
         raise HTTPException(422, "Each KPI entry can only be included once")
@@ -500,7 +634,7 @@ def submit_month_entries(month: date, data: BulkEntrySubmission, user: User=Depe
         entry.actual = item.actual
         entry.employee_comments = item.employee_comments
         calculate(entry, kpi, db.get(EmployeeKPI, (entry.employee_id, entry.kpi_id)))
-        entry.status = "Submitted"
+        entry.status = submission_status
     db.commit()
     return {"submitted": len(editable_rows), "month": month.isoformat()}
 
@@ -538,8 +672,14 @@ def delete_employee(employee_id: int, db: Session=Depends(get_db), admin: User=D
     assignment = db.get(EmployeeSupervisor, employee_id)
     if assignment:
         db.delete(assignment)
+    manager_assignment = db.get(EmployeeManager, employee_id)
+    if manager_assignment:
+        db.delete(manager_assignment)
     if linked_user:
         db.query(EmployeeSupervisor).filter(EmployeeSupervisor.supervisor_user_id == linked_user.id).delete(synchronize_session=False)
+        db.query(EmployeeManager).filter(EmployeeManager.manager_user_id == linked_user.id).delete(synchronize_session=False)
+        db.query(ManagerPartner).filter(or_(ManagerPartner.manager_user_id == linked_user.id,
+                                            ManagerPartner.partner_user_id == linked_user.id)).delete(synchronize_session=False)
         db.query(PasswordResetToken).filter(PasswordResetToken.user_id == linked_user.id).delete(synchronize_session=False)
         db.delete(linked_user)
     db.commit()
@@ -558,14 +698,20 @@ def entries(month: str|None=None, employee_id: int|None=None, db: Session=Depend
         q = q.filter(Entry.employee_id.in_(visible_ids)) if visible_ids else q.filter(Entry.id == -1)
         if employee_id:
             q = q.filter(Entry.employee_id == employee_id)
-    elif user.role in ("Partner", "Admin", "Manager"):
+    elif user.role == "Manager":
+        visible_ids = _managed_employee_ids(user, db)
+        q = q.filter(Entry.employee_id.in_(visible_ids)) if visible_ids else q.filter(Entry.id == -1)
+        if employee_id:
+            q = q.filter(Entry.employee_id == employee_id)
+    elif user.role in ("Partner", "Admin"):
         if employee_id:
             q=q.filter(Entry.employee_id==employee_id)
     else:
         raise HTTPException(403, "Insufficient permissions")
     rows = q.all()
-    own_employee = _linked_employee(user, db) if user.role in ("Supervisor", "Partner") else None
+    own_employee = _linked_employee(user, db) if user.role in ("Supervisor", "Manager", "Partner") else None
     supervised_ids = _supervised_employee_ids(user, db) if user.role == "Supervisor" else set()
+    managed_ids = _managed_employee_ids(user, db) if user.role == "Manager" else set()
     return [{"id": entry.id, "employee_id": entry.employee_id, "employee_name": employee_name,
              "kpi_id": entry.kpi_id, "kpi_name": kpi.name, "month": entry.month,
              "actual": entry.actual, "performance_pct": entry.performance_pct, "score": entry.score,
@@ -573,9 +719,11 @@ def entries(month: str|None=None, employee_id: int|None=None, db: Session=Depend
              "final_score": entry.final_score, "status": entry.status,
              "workflow_bypassed": entry.workflow_bypassed,
              "employee_comments": entry.employee_comments,
-             "supervisor_comments": entry.supervisor_comments, "partner_comments": entry.partner_comments,
+             "supervisor_comments": entry.supervisor_comments, "manager_comments": entry.manager_comments,
+             "partner_comments": entry.partner_comments,
              "can_review": ((user.role == "Supervisor" and entry.status == "Submitted" and not entry.workflow_bypassed and entry.employee_id in supervised_ids and (not own_employee or own_employee.id != entry.employee_id)) or
-                            (user.role == "Partner" and entry.status == "Supervisor Approved" and not entry.workflow_bypassed and (not own_employee or own_employee.id != entry.employee_id))),
+                            (user.role == "Manager" and entry.status in ("Supervisor Approved", "Submitted to Manager") and not entry.workflow_bypassed and entry.employee_id in managed_ids and (not own_employee or own_employee.id != entry.employee_id)) or
+                            (user.role == "Partner" and entry.status in ("Manager Approved", "Submitted to Partner") and not entry.workflow_bypassed and _partner_for_employee(entry.employee_id, db) == user.id and (not own_employee or own_employee.id != entry.employee_id))),
              "has_context": entry.context is not None,
              "context_filename": _unpack_context(entry.context)[0] if entry.context else None}
             for entry, employee_name, kpi in rows]
@@ -638,7 +786,7 @@ def delete_entry_context(entry_id: int, db: Session=Depends(get_db), user: User=
 
 @router.patch("/entries/{entry_id}", response_model=EntryOut, response_model_exclude_unset=True)
 def update_entry(entry_id:int, data:EntryUpdate, db:Session=Depends(get_db), user:User=Depends(current_user)):
-    if user.role not in ("Employee", "Supervisor", "Partner"):
+    if user.role not in ("Employee", "Supervisor", "Partner", "Manager"):
         raise HTTPException(403, "This account cannot edit personal KPI actuals")
     obj=db.get(Entry, entry_id)
     if not obj or obj.status not in ("Draft","Rejected"): raise HTTPException(400,"Entry unavailable for editing")
@@ -680,16 +828,14 @@ def admin_update_entry_actual(entry_id: int, data: AdminEntryActualUpdate,
 
 @router.post("/entries/{entry_id}/submit", response_model=EntryOut, response_model_exclude_unset=True)
 def submit(entry_id:int, db:Session=Depends(get_db), user:User=Depends(current_user)):
-    if user.role not in ("Employee", "Supervisor", "Partner"):
+    if user.role not in ("Employee", "Supervisor", "Partner", "Manager"):
         raise HTTPException(403, "This account cannot submit personal KPI actuals")
     obj=db.get(Entry,entry_id)
     if not obj or obj.actual is None: raise HTTPException(400,"Actual is required")
     employee = _linked_employee(user, db)
     if not employee or obj.employee_id != employee.id: raise HTTPException(404, "Entry not found")
     if obj.status not in ("Draft", "Rejected"): raise HTTPException(400, "Entry unavailable for submission")
-    if not _supervisor_assigned(employee.id, db):
-        raise HTTPException(409, "An Admin must assign a Supervisor before you can submit KPI actuals")
-    obj.status="Submitted"; db.commit(); db.refresh(obj); return obj
+    obj.status=_submission_status(user, employee.id, db); db.commit(); db.refresh(obj); return obj
 
 @router.patch("/entries/{entry_id}/review", response_model=EntryOut, response_model_exclude_unset=True)
 def review(entry_id:int, data:ReviewUpdate, db:Session=Depends(get_db), user:User=Depends(current_user)):
@@ -698,7 +844,8 @@ def review(entry_id:int, data:ReviewUpdate, db:Session=Depends(get_db), user:Use
     if not _can_review_entry(user, obj, db):
         raise HTTPException(403, "This entry is not in your review queue")
     is_supervisor_review = user.role == "Supervisor"
-    comments = data.supervisor_comments if is_supervisor_review else data.partner_comments
+    is_manager_review = user.role == "Manager"
+    comments = data.supervisor_comments if is_supervisor_review else data.manager_comments if is_manager_review else data.partner_comments
     if data.status == "Rejected" and not (comments or "").strip():
         raise HTTPException(422, "Add reviewer feedback before rejecting an entry")
     if data.status == "Approved" and obj.actual is None:
@@ -706,6 +853,9 @@ def review(entry_id:int, data:ReviewUpdate, db:Session=Depends(get_db), user:Use
     if is_supervisor_review:
         obj.supervisor_comments = comments
         obj.status = "Supervisor Approved" if data.status == "Approved" else "Rejected"
+    elif is_manager_review:
+        obj.manager_comments = comments
+        obj.status = "Manager Approved" if data.status == "Approved" else "Rejected"
     else:
         obj.partner_comments = comments
         obj.status = "Approved" if data.status == "Approved" else "Rejected"
@@ -720,7 +870,7 @@ def import_entry_actuals(file: UploadFile=File(...), month: date=Form(...), empl
                          db: Session=Depends(get_db), user: User=Depends(current_user)):
     if bypass_approval and user.role != "Admin":
         raise HTTPException(403, "Only Admins can bypass the approval workflow")
-    if user.role in ("Employee", "Supervisor", "Partner"):
+    if user.role in ("Employee", "Supervisor", "Partner", "Manager"):
         employee = _linked_employee(user, db)
         if not employee:
             raise HTTPException(404, "No employee profile is linked to this account")

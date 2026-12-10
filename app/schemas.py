@@ -79,10 +79,17 @@ class BulkEntrySubmission(BaseModel):
 class ReviewUpdate(BaseModel):
     status: str = Field(pattern="^(Approved|Rejected)$")
     supervisor_comments: str|None = None
+    manager_comments: str|None = None
     partner_comments: str|None = None
 
 class SupervisorAssignmentUpdate(BaseModel):
     supervisor_user_id: int|None = None
+
+class ManagerAssignmentUpdate(BaseModel):
+    manager_user_id: int|None = None
+
+class ManagerPartnerAssignmentUpdate(BaseModel):
+    partner_user_id: int|None = None
 
 class GenerateRequest(BaseModel):
     month: date
@@ -140,6 +147,7 @@ class EntryOut(BaseModel):
     workflow_bypassed: bool = False
     employee_comments: str|None = None
     supervisor_comments: str|None = None
+    manager_comments: str|None = None
     partner_comments: str|None = None
     can_review: bool = False
     has_context: bool = False
